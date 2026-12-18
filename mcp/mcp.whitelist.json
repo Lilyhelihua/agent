@@ -1,0 +1,49 @@
+{
+  "$comment": "MCP 白名单。原则：能用 CLI 解决的不用 MCP；第三方 MCP 先读源码再挂；客户环境只留必要项。",
+  "maxServers": 8,
+  "servers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest"],
+      "why": "浏览器验收与探索式测试，验收 agent 的必备工具",
+      "scope": "dev"
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "why": "PR / issue / 评审流程，交付留痕",
+      "scope": "dev",
+      "note": "需要 GITHUB_TOKEN，禁止使用个人全权限 token，用细粒度 token"
+    },
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres"],
+      "why": "查表结构与策略，验证 RLS 是否写全",
+      "scope": "dev",
+      "note": "只挂只读账号，绝不挂 service_role"
+    },
+    "sentry": {
+      "command": "npx",
+      "args": ["-y", "@sentry/mcp-server@latest"],
+      "why": "线上错误回流，把真实失败变成回归用例",
+      "scope": "ops"
+    },
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp@latest"],
+      "why": "拉取依赖的最新文档，减少凭记忆写 API",
+      "scope": "dev"
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "./"],
+      "why": "受控路径读写，路径参数锁在当前仓库",
+      "scope": "dev"
+    }
+  },
+  "removed": {
+    "sequential-thinking": "内置推理已够，省 token",
+    "puppeteer": "与 playwright 重复",
+    "browserbase": "需外部账号，先用本地 playwright"
+  }
+}
