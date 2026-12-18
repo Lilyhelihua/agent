@@ -5,6 +5,7 @@
 
 # 一键闸门：lint -> typecheck -> unit -> e2e -> audit
 # 任一步失败即中止，不继续（避免后面的绿灯掩盖前面的红灯）
+# 没测试就不许判通过：必需步骤缺失 / 未接入 / 无法执行一律 BLOCKED，整体不通过并退出 1
 
 $ErrorActionPreference = "Continue"
 $Project = (Resolve-Path $Project).Path
@@ -30,12 +31,15 @@ if (Test-Path $pkgPath) {
     if ($pkg.scripts) { $scripts = $pkg.scripts.PSObject.Properties.Name }
 }
 
+# unit 的判据与执行命令必须一致：判据是 package.json 的 test 脚本，执行的也是同一个 test 脚本
+$testCmd = "$runScript test"
+
 $steps = @(
-    @{ Name = "lint";      Cmd = "$runScript lint" },
-    @{ Name = "typecheck"; Cmd = "$runScript typecheck" },
-    @{ Name = "unit";      Cmd = "$runScript test -- --run" },
-    @{ Name = "e2e";       Cmd = "$pm exec playwright test" },
-    @{ Name = "audit";     Cmd = "$pm audit --audit-level=high" }
+    @{ Name = "lint";      Cmd = "$runScript lint";              ScriptKey = "lint";      Missing = "package.json 无 lint 脚本（未接入 ESLint）" },
+    @{ Name = "typecheck"; Cmd = "$runScript typecheck";         ScriptKey = "typecheck"; Missing = "package.json 无 typecheck 脚本（未接入类型检查）" },
+    @{ Name = "unit";      Cmd = $testCmd;                       ScriptKey = "test";      Missing = "package.json 无 test 脚本（未接入单元测试）" },
+    @{ Name = "e2e";       Cmd = "$pm exec playwright test";     ScriptKey = $null;       Missing = "未接入 Playwright（缺 playwright.config）" },
+    @{ Name = "audit";     Cmd = "$pm audit --audit-level=high"; ScriptKey = $null;       Missing = "" }
 )
 
 $results = @()
@@ -47,15 +51,14 @@ $hasE2E = (Test-Path (Join-Path $Project "playwright.config.ts")) -or
 
 foreach ($s in $steps) {
     if ($aborted) {
-        $results += [pscustomobject]@{ Step = $s.Name; Status = "SKIPPED"; Note = "前序失败，已中止" }
+        $results += [pscustomobject]@{ Step = $s.Name; Status = "NOTRUN"; Note = "前序失败，未执行" }
         continue
     }
-    if ($s.Name -eq "e2e" -and (-not $hasE2E)) {
-        $results += [pscustomobject]@{ Step = $s.Name; Status = "SKIP"; Note = "未接入 Playwright（缺 playwright.config）" }
-        continue
-    }
-    if (($s.Name -eq "lint" -or $s.Name -eq "typecheck" -or $s.Name -eq "unit") -and ($scripts -notcontains $s.Name)) {
-        $results += [pscustomobject]@{ Step = $s.Name; Status = "SKIP"; Note = "package.json 无此脚本" }
+    $hasScript = (-not $s.ScriptKey) -or ($scripts -contains $s.ScriptKey)
+    $hasConfig = ($s.Name -ne "e2e") -or $hasE2E
+    if ((-not $hasScript) -or (-not $hasConfig)) {
+        # 必需步骤缺失 / 未接入：直接 BLOCKED，不再降级为 SKIP
+        $results += [pscustomobject]@{ Step = $s.Name; Status = "BLOCKED"; Note = $s.Missing }
         continue
     }
 
@@ -77,24 +80,41 @@ foreach ($s in $steps) {
     }
 }
 
-$failed = @($results | Where-Object { $_.Status -eq "FAIL" }).Count
+$passed  = @($results | Where-Object { $_.Status -eq "PASS" }).Count
+$failed  = @($results | Where-Object { $_.Status -eq "FAIL" }).Count
+$blocked = @($results | Where-Object { $_.Status -eq "BLOCKED" }).Count
+$notRun  = @($results | Where-Object { $_.Status -eq "NOTRUN" }).Count
+
+# 通过 = 该跑的步骤都真跑过且都绿；BLOCKED / NOTRUN / SKIP 一律不算通过
 $verdict = "通过"
-if ($failed -gt 0) { $verdict = "不通过" }
+if ($failed -gt 0 -or $blocked -gt 0 -or $notRun -gt 0) { $verdict = "不通过" }
 
 $md = @()
 $md += "# 闸门报告 $stamp"
 $md += ""
-$md += "结论：**$verdict** ｜ 失败步骤：$failed ｜ 包管理器：$pm"
+$md += "结论：**$verdict** ｜ 通过 $passed ｜ 失败 $failed ｜ 阻塞 $blocked ｜ 未执行 $notRun ｜ 包管理器：$pm"
+$md += ""
+$md += "> 只有 PASS（真正跑过且退出码 0）计入通过；BLOCKED = 必需步骤缺失 / 未接入，NOTRUN = 前序失败未执行，均判不通过。"
+$md += "> 必需步骤：lint、typecheck、unit、e2e。audit 为提示项（WARN），不计入通过。"
 $md += ""
 $md += "| 步骤 | 结果 | 备注 |"
 $md += "| --- | --- | --- |"
 foreach ($r in $results) { $md += "| $($r.Step) | $($r.Status) | $($r.Note) |" }
+
+$bad = @($results | Where-Object { $_.Status -eq "BLOCKED" -or $_.Status -eq "FAIL" -or $_.Status -eq "NOTRUN" })
+if ($bad.Count -gt 0) {
+    $md += ""
+    $md += "## 未通过原因"
+    foreach ($r in $bad) { $md += "- $($r.Step)（$($r.Status)）：$($r.Note)" }
+}
+
 $md += ""
 $md += "## 下一步"
-if ($failed -gt 0) {
-    $md += "1. 打开对应 .log 定位根因"
-    $md += "2. 交还 builder 修复（禁止改测试求绿）"
-    $md += "3. 重跑本脚本，直到全绿"
+if ($verdict -ne "通过") {
+    $md += "1. 先处理 BLOCKED：补上 test / e2e 等必需步骤（不可跳过、不可改断言求绿）"
+    $md += "2. 打开对应 .log 定位 FAIL 根因"
+    $md += "3. 交还 builder 修复（禁止改测试求绿）"
+    $md += "4. 重跑本脚本，直到全部 PASS"
 } else {
     $md += "1. 交 security-reviewer 做 G6"
     $md += "2. 交 acceptance-runner 做 G7"
@@ -103,4 +123,4 @@ Set-Content -Path $report -Value ($md -join "`n") -Encoding UTF8
 
 Write-Host ""
 Write-Host "报告：$report" -ForegroundColor Green
-if ($failed -gt 0) { exit 1 } else { exit 0 }
+if ($verdict -ne "通过") { exit 1 } else { exit 0 }
